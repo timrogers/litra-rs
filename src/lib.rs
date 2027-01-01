@@ -314,6 +314,38 @@ impl DeviceHandle {
         Ok(system_serial_number)
     }
 
+    /// Queries the unit ID of the device, eight hexadecimal digits that are unique to it. It is the
+    /// same over USB and Bluetooth.
+    ///
+    /// This may return None if the device doesn't provide a unit ID.
+    pub fn unit_id(&self) -> DeviceResult<Option<String>> {
+        Ok(self
+            .device_information()?
+            .map(|information| information.unit_id()))
+    }
+
+    /// Queries the firmware version of the device, as shown in Logitech G HUB, e.g. `1.2.73`.
+    ///
+    /// This may return None if the device doesn't provide a firmware version.
+    pub fn firmware_version(&self) -> DeviceResult<Option<String>> {
+        let Some(information) = self.device_information()? else {
+            return Ok(None);
+        };
+
+        // The device has several entities, such as a bootloader and the firmware itself
+        for entity in 0..information.entity_count() {
+            let reply = self.query(&generate_get_firmware_information_bytes(
+                information.feature_index,
+                entity,
+            ))?;
+            if let Some(firmware_version) = parse_firmware_version(&reply) {
+                return Ok(Some(firmware_version));
+            }
+        }
+
+        Ok(None)
+    }
+
     /// Queries what the device tells about itself. Returns `None` if the device doesn't support
     /// this. The information never changes, so the device is only asked once.
     fn device_information(&self) -> DeviceResult<Option<DeviceInformation>> {
@@ -630,11 +662,42 @@ struct DeviceInformation {
 }
 
 impl DeviceInformation {
+    fn entity_count(&self) -> u8 {
+        self.reply[HEADER_LENGTH].min(MAXIMUM_ENTITY_COUNT)
+    }
+
+    fn unit_id(&self) -> String {
+        self.reply[HEADER_LENGTH + 1..HEADER_LENGTH + 5]
+            .iter()
+            .map(|byte| format!("{:02x}", byte))
+            .collect()
+    }
+
     /// Returns true if the device can be asked for its serial number.
     fn has_serial_number(&self) -> bool {
         // The capabilities are in byte 14 after the header
         self.reply[HEADER_LENGTH + 14] & 0x01 != 0
     }
+}
+
+/// The most entities to ask for their firmware information. Each one needs its own software ID, see
+/// [`generate_get_firmware_information_bytes`].
+const MAXIMUM_ENTITY_COUNT: u8 = 8;
+
+/// Returns the firmware version from a reply about one of the device's entities, or `None` if the
+/// entity isn't the firmware.
+fn parse_firmware_version(reply: &Report) -> Option<String> {
+    let entity = &reply[HEADER_LENGTH..];
+    let is_firmware = entity[0] & 0x0f == 0;
+    // The version is stored as decimal digits, so 0x73 means 73
+    let is_decimal = entity[4..8]
+        .iter()
+        .all(|byte| byte >> 4 <= 9 && byte & 0x0f <= 9);
+
+    (is_firmware && is_decimal).then(|| {
+        let build = u16::from_be_bytes([entity[6], entity[7]]);
+        format!("{:x}.{:x}.{:x}", entity[4], entity[5], build)
+    })
 }
 
 fn parse_serial_number(reply: &Report) -> Option<String> {
@@ -942,6 +1005,33 @@ fn generate_get_device_information_bytes(feature_index: u8) -> [u8; 20] {
     ]
 }
 
+/// The reply doesn't say which entity it is about. Another process may be asking about a different
+/// one, so each entity gets its own software ID (the lower half of the fourth byte).
+fn generate_get_firmware_information_bytes(feature_index: u8, entity: u8) -> [u8; 20] {
+    [
+        0x11,
+        0xff,
+        feature_index,
+        0x10 | (entity + 1),
+        entity,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    ]
+}
+
 fn generate_get_serial_number_bytes(feature_index: u8) -> [u8; 20] {
     [
         0x11,
@@ -992,6 +1082,43 @@ mod tests {
 
         information.reply[18] = 0x00;
         assert!(!information.has_serial_number());
+    }
+
+    #[test]
+    fn test_device_information_unit_id() {
+        let information = DeviceInformation {
+            feature_index: 0x02,
+            reply: DEVICE_INFORMATION_REPLY,
+        };
+        assert_eq!(information.entity_count(), 4);
+        assert_eq!(information.unit_id(), "01234567");
+    }
+
+    #[test]
+    fn test_parse_firmware_version() {
+        let bootloader: Report = [
+            0x11, 0xff, 0x02, 0x11, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut firmware: Report = [
+            0x11, 0xff, 0x02, 0x12, 0x00, 0x49, 0x4c, 0x4c, 0x01, 0x02, 0x00, 0x73, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(parse_firmware_version(&bootloader), None);
+        assert_eq!(
+            parse_firmware_version(&firmware),
+            Some("1.2.73".to_string())
+        );
+
+        firmware[11] = 0x7a;
+        assert_eq!(parse_firmware_version(&firmware), None);
+    }
+
+    #[test]
+    fn test_firmware_information_requests_can_be_told_apart() {
+        let first = generate_get_firmware_information_bytes(0x02, 0);
+        let second = generate_get_firmware_information_bytes(0x02, 1);
+        assert_ne!(first[..HEADER_LENGTH], second[..HEADER_LENGTH]);
     }
 
     #[test]
