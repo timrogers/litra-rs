@@ -512,7 +512,7 @@ const REPORT_LENGTH: usize = 20;
 type Report = [u8; REPORT_LENGTH];
 
 /// How long to wait for the device to reply before sending a request again.
-const REPLY_TIMEOUT: Duration = Duration::from_millis(300);
+const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// How many times to send a request before giving up.
 const REQUEST_ATTEMPTS: usize = 5;
