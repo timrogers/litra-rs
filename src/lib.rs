@@ -429,8 +429,22 @@ impl DeviceHandle {
         let message = generate_set_back_color_bytes(zone_id, red.max(1), green.max(1), blue.max(1));
 
         self.hid_device.write(&message)?;
-        self.hid_device
-            .write(&[0x11, 0xff, 0x0C, 0x7B, 0, 0, 1, 0, 0])?;
+        self.hid_device.write(&generate_show_back_color_bytes())?;
+        Ok(())
+    }
+
+    /// Sets all zones on the colorful back side of the Litra Beam LX to the same color. The zones change together, unlike with one call to [`DeviceHandle::set_back_color`] per zone. Only Litra Beam LX devices are supported.
+    pub fn set_back_color_for_all_zones(&self, red: u8, green: u8, blue: u8) -> DeviceResult<()> {
+        if self.device_type != DeviceType::LitraBeamLX {
+            return Err(DeviceError::UnsupportedDeviceType);
+        }
+
+        // The device seems to freak out if these values are 0, prevent it
+        let message =
+            generate_set_back_color_for_all_zones_bytes(red.max(1), green.max(1), blue.max(1));
+
+        self.hid_device.write(&message)?;
+        self.hid_device.write(&generate_show_back_color_bytes())?;
         Ok(())
     }
 
@@ -680,6 +694,20 @@ fn generate_set_back_color_bytes(zone_id: u8, red: u8, green: u8, blue: u8) -> [
     ]
 }
 
+/// Sets one color for a list of zones: the color, followed by the zone numbers.
+fn generate_set_back_color_for_all_zones_bytes(red: u8, green: u8, blue: u8) -> [u8; 20] {
+    [
+        0x11, 0xff, 0x0C, 0x6B, red, green, blue, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+/// The device holds back new colors until it receives this.
+fn generate_show_back_color_bytes() -> [u8; 20] {
+    [
+        0x11, 0xff, 0x0C, 0x7B, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
 fn generate_set_back_brightness_percentage_bytes(brightness: u8) -> [u8; 20] {
     [
         0x11, 0xff, 0x0a, 0x2b, 0x00, brightness, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -752,5 +780,14 @@ mod tests {
             Some(DeviceType::LitraBeamLX)
         );
         assert_eq!(device_type_from_product_id(0x0000), None);
+    }
+
+    #[test]
+    fn sets_the_back_color_of_all_zones_in_one_message() {
+        let message = generate_set_back_color_for_all_zones_bytes(0xff, 0x80, 0x01);
+        assert_eq!(message[..4], [0x11, 0xff, 0x0c, 0x6b]);
+        assert_eq!(message[4..7], [0xff, 0x80, 0x01]);
+        assert_eq!(message[7..14], [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(message[14..], [0; 6]);
     }
 }

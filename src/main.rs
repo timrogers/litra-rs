@@ -1112,17 +1112,8 @@ fn handle_back_color_command(
         Some(&DeviceType::LitraBeamLX),
         |device_handle| match hex_to_rgb(hex) {
             Ok((r, g, b)) => match zone_id {
-                None => {
-                    for i in 1..=7 {
-                        device_handle.set_back_color(i, r, g, b)?;
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Ok(())
-                }
-                Some(id) => {
-                    device_handle.set_back_color(id, r, g, b)?;
-                    Ok(())
-                }
+                None => device_handle.set_back_color_for_all_zones(r, g, b),
+                Some(id) => device_handle.set_back_color(id, r, g, b),
             },
             Err(error) => Err(DeviceError::InvalidColor(error)),
         },
