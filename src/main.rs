@@ -45,7 +45,7 @@ impl TypedValueParser for DeviceTypeValueParser {
 #[cfg(feature = "mcp")]
 mod mcp;
 
-/// Control your USB-connected Logitech Litra lights from the command line
+/// Control your Logitech Litra lights from the command line
 #[cfg(feature = "cli")]
 #[derive(Debug, Parser)]
 #[clap(

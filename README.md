@@ -19,11 +19,18 @@ With this tool, you can:
 
 ## Supported devices
 
-The following Logitech Litra devices, __connected via USB__, are supported:
+The following Logitech Litra devices are supported over USB:
 
 * [Logitech Litra Glow](https://www.logitech.com/en-gb/products/lighting/litra-glow.946-000002.html)
 * [Logitech Litra Beam](https://www.logitech.com/en-gb/products/lighting/litra-beam.946-000007.html)
 * [Logitech Litra Beam LX](https://www.logitechg.com/en-gb/products/cameras-lighting/litra-beam-lx-led-light.946-000015.html)
+
+Bluetooth LE support is limited to:
+
+* Logitech Litra Beam
+* Logitech Litra Beam LX
+
+The Litra Glow is currently supported over USB only.
 
 ## Installation
 
