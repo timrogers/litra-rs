@@ -34,6 +34,7 @@
 use hidapi::{DeviceInfo, HidApi, HidDevice, HidError};
 use std::error::Error;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 /// Litra context.
 ///
@@ -307,16 +308,43 @@ impl DeviceHandle {
         }
     }
 
+    /// Sends a request to the device and returns the reply to that request.
+    ///
+    /// The device's reports are delivered to every process that has it open, so the next report
+    /// is not necessarily the reply to our request.
+    fn query(&self, request: &Report) -> DeviceResult<Report> {
+        // Discard reports that arrived before this request, as they may hold outdated values.
+        let mut discarded = [0x00; REPORT_LENGTH];
+        while self.hid_device.read_timeout(&mut discarded, 0)? > 0 {}
+
+        // The device sometimes ignores a request that arrives while it is handling another, so ask
+        // again if there is no reply.
+        for _ in 0..REQUEST_ATTEMPTS {
+            self.hid_device.write(request)?;
+
+            let reply = read_reply(request, REPLY_TIMEOUT, |report, timeout| {
+                // Round up, so that we never poll with a timeout of zero before the deadline.
+                self.hid_device
+                    .read_timeout(report, timeout.as_millis() as i32 + 1)
+            })?;
+            if let Some(reply) = reply {
+                return Ok(reply);
+            }
+        }
+
+        Err(HidError::HidApiError {
+            message: "The device did not reply".to_string(),
+        }
+        .into())
+    }
+
     /// Queries the current power status of the device. Returns `true` if the device is currently on.
     pub fn is_on(&self) -> DeviceResult<bool> {
         let message = generate_is_on_bytes(&self.device_type);
 
-        self.hid_device.write(&message)?;
+        let response = self.query(&message)?;
 
-        let mut response_buffer = [0x00; 20];
-        let response = self.hid_device.read(&mut response_buffer[..])?;
-
-        Ok(response_buffer[..response][4] == 1)
+        Ok(response[4] == 1)
     }
 
     /// Sets the power status of the device. Turns the device on if `true` is passed and turns it
@@ -332,13 +360,9 @@ impl DeviceHandle {
     pub fn brightness_in_lumen(&self) -> DeviceResult<u16> {
         let message = generate_get_brightness_in_lumen_bytes(&self.device_type);
 
-        self.hid_device.write(&message)?;
+        let response = self.query(&message)?;
 
-        let mut response_buffer = [0x00; 20];
-        let response = self.hid_device.read(&mut response_buffer[..])?;
-
-        Ok(u16::from(response_buffer[..response][4]) * 256
-            + u16::from(response_buffer[..response][5]))
+        Ok(u16::from(response[4]) * 256 + u16::from(response[5]))
     }
 
     /// Sets the device's brightness in Lumen.
@@ -378,12 +402,8 @@ impl DeviceHandle {
     pub fn temperature_in_kelvin(&self) -> DeviceResult<u16> {
         let message = generate_get_temperature_in_kelvin_bytes(&self.device_type);
 
-        self.hid_device.write(&message)?;
-
-        let mut response_buffer = [0x00; 20];
-        let response = self.hid_device.read(&mut response_buffer[..])?;
-        Ok(u16::from(response_buffer[..response][4]) * 256
-            + u16::from(response_buffer[..response][5]))
+        let response = self.query(&message)?;
+        Ok(u16::from(response[4]) * 256 + u16::from(response[5]))
     }
 
     /// Sets the device's color temperature in Kelvin.
@@ -482,12 +502,9 @@ impl DeviceHandle {
         }
         let message = generate_get_back_on_bytes();
 
-        self.hid_device.write(&message)?;
+        let response = self.query(&message)?;
 
-        let mut response_buffer = [0x00; 20];
-        let response = self.hid_device.read(&mut response_buffer[..])?;
-
-        Ok(response_buffer[..response][4] == 1)
+        Ok(response[4] == 1)
     }
 
     /// Queries the brightness of the colorful back side of the Litra Beam LX as a percentage. Only Litra Beam LX devices are supported.
@@ -497,15 +514,68 @@ impl DeviceHandle {
         }
         let message = generate_get_back_brightness_percentage_bytes();
 
-        self.hid_device.write(&message)?;
-
-        let mut response_buffer = [0x00; 20];
-        let response = self.hid_device.read(&mut response_buffer[..])?;
+        let response = self.query(&message)?;
 
         // The brightness is returned as a 16-bit value but represents a percentage
-        let brightness = u16::from(response_buffer[..response][4]) * 256
-            + u16::from(response_buffer[..response][5]);
+        let brightness = u16::from(response[4]) * 256 + u16::from(response[5]);
         Ok(brightness as u8)
+    }
+}
+
+const REPORT_LENGTH: usize = 20;
+type Report = [u8; REPORT_LENGTH];
+
+/// How long to wait for the device to reply before sending a request again.
+const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How many times to send a request before giving up.
+const REQUEST_ATTEMPTS: usize = 5;
+
+/// The number of bytes at the start of a request that the device repeats in its reply: the report
+/// ID, device index, feature index, and function and software ID.
+const HEADER_LENGTH: usize = 4;
+
+/// The feature index that the device uses in a reply to report an error. It is followed by the
+/// feature index and function of the failed request, and then an error code.
+const ERROR_FEATURE_INDEX: u8 = 0xff;
+
+/// Reads reports using `read` until one is the reply to `request`, skipping all others. Returns
+/// `None` if there is no reply within `timeout`.
+///
+/// `read` is given the remaining time to wait, and returns the number of bytes read, or zero if no
+/// report arrived in time.
+fn read_reply(
+    request: &Report,
+    timeout: Duration,
+    mut read: impl FnMut(&mut Report, Duration) -> Result<usize, HidError>,
+) -> DeviceResult<Option<Report>> {
+    let deadline = Instant::now() + timeout;
+    let error_header = [
+        request[0],
+        request[1],
+        ERROR_FEATURE_INDEX,
+        request[2],
+        request[3],
+    ];
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+
+        let mut report = [0x00; REPORT_LENGTH];
+        let length = read(&mut report, remaining)?;
+
+        if report[..length].starts_with(&request[..HEADER_LENGTH]) {
+            return Ok(Some(report));
+        }
+        if report[..length].starts_with(&error_header) {
+            return Err(HidError::HidApiError {
+                message: format!("The device returned error code {}", report[5]),
+            }
+            .into());
+        }
     }
 }
 
@@ -756,6 +826,66 @@ fn generate_get_back_brightness_percentage_bytes() -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+
+    // The start of reports captured from a Litra Glow
+    const IS_ON_REPLY: &[u8] = &[0x11, 0xff, 0x04, 0x01, 0x01, 0x00];
+    const BRIGHTNESS_REPLY: &[u8] = &[0x11, 0xff, 0x04, 0x31, 0x00, 0x70];
+    const TEMPERATURE_REPLY: &[u8] = &[0x11, 0xff, 0x04, 0x81, 0x10, 0x68];
+    const SET_BRIGHTNESS_REPLY: &[u8] = &[0x11, 0xff, 0x04, 0x4c, 0x00, 0x00];
+
+    fn read_reply_from(request: &Report, reports: &[&[u8]]) -> DeviceResult<Option<Report>> {
+        let mut reports: VecDeque<_> = reports.iter().collect();
+        read_reply(
+            request,
+            Duration::from_millis(20),
+            |buffer, timeout| match reports.pop_front() {
+                Some(report) => {
+                    buffer[..report.len()].copy_from_slice(report);
+                    Ok(buffer.len())
+                }
+                None => {
+                    std::thread::sleep(timeout);
+                    Ok(0)
+                }
+            },
+        )
+    }
+
+    #[test]
+    fn test_read_reply_skips_replies_to_other_requests() {
+        let reports = [
+            IS_ON_REPLY,
+            SET_BRIGHTNESS_REPLY,
+            TEMPERATURE_REPLY,
+            BRIGHTNESS_REPLY,
+        ];
+        let request = generate_get_brightness_in_lumen_bytes(&DeviceType::LitraGlow);
+        let reply = read_reply_from(&request, &reports).unwrap().unwrap();
+        assert_eq!(&reply[..6], BRIGHTNESS_REPLY);
+    }
+
+    #[test]
+    fn test_read_reply_times_out_without_a_matching_reply() {
+        let request = generate_is_on_bytes(&DeviceType::LitraGlow);
+        let reply = read_reply_from(&request, &[BRIGHTNESS_REPLY]).unwrap();
+        assert!(reply.is_none());
+    }
+
+    #[test]
+    fn test_read_reply_returns_errors_for_this_request_only() {
+        let request = generate_is_on_bytes(&DeviceType::LitraGlow);
+        let other_error: &[u8] = &[0x11, 0xff, 0xff, 0x04, 0xf1, 0x07];
+        let own_error: &[u8] = &[0x11, 0xff, 0xff, 0x04, 0x01, 0x07];
+
+        let reply = read_reply_from(&request, &[other_error, IS_ON_REPLY])
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply[..6], IS_ON_REPLY);
+
+        let error = read_reply_from(&request, &[own_error]).unwrap_err();
+        assert!(error.to_string().contains("error code 7"));
+    }
 
     #[test]
     fn maps_product_ids_to_device_types() {
