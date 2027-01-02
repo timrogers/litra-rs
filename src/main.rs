@@ -725,6 +725,10 @@ pub struct DeviceInfo {
     pub is_back_on: Option<bool>,
     #[cfg_attr(feature = "cli", tabled(skip))]
     pub back_brightness_percentage: Option<u8>,
+    #[cfg_attr(feature = "cli", tabled(skip))]
+    pub firmware_version: Option<String>,
+    #[cfg_attr(feature = "cli", tabled(skip))]
+    pub unit_id: Option<String>,
 }
 
 fn get_connected_devices() -> Result<Vec<DeviceInfo>, CliError> {
@@ -823,6 +827,8 @@ fn get_connected_devices() -> Result<Vec<DeviceInfo>, CliError> {
                 maximum_temperature_in_kelvin: device_handle.maximum_temperature_in_kelvin(),
                 is_back_on,
                 back_brightness_percentage,
+                firmware_version: device_handle.firmware_version().ok().flatten(),
+                unit_id: device_handle.unit_id().ok().flatten(),
             })
         })
         .collect();

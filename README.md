@@ -94,7 +94,7 @@ By default, these commands target all connected Litra devices, but this can be f
 
 The following commands are also included:
 
-- `litra devices`: List Logitech Litra devices connected to your computer. This will be returned in human-readable format by default, or you can get JSON output with the `--json` flag.
+- `litra devices`: List Logitech Litra devices connected to your computer. This will be returned in human-readable format by default, or you can get JSON output with the `--json` flag. The JSON output also includes the firmware version and unit ID of each device.
 
 Each CLI command can also be called with `--help` for more detailed documentation.
 

@@ -31,7 +31,8 @@
 #![cfg_attr(not(test), deny(clippy::panic_in_result_fn))]
 #![cfg_attr(not(debug_assertions), deny(clippy::used_underscore_binding))]
 
-use hidapi::{DeviceInfo, HidApi, HidDevice, HidError};
+use hidapi::{BusType, DeviceInfo, HidApi, HidDevice, HidError};
+use std::cell::OnceCell;
 use std::error::Error;
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -255,6 +256,7 @@ impl Device<'_> {
         Ok(DeviceHandle {
             hid_device,
             device_type: self.device_type,
+            device_information: OnceCell::new(),
         })
     }
 }
@@ -264,6 +266,7 @@ impl Device<'_> {
 pub struct DeviceHandle {
     hid_device: HidDevice,
     device_type: DeviceType,
+    device_information: OnceCell<Option<DeviceInformation>>,
 }
 
 impl DeviceHandle {
@@ -281,20 +284,88 @@ impl DeviceHandle {
 
     /// Returns the serial number of the device.
     ///
+    /// Some devices, such as the Litra Beam LX, don't provide a serial number over USB, and over
+    /// Bluetooth the operating system may provide the Bluetooth address instead. In those cases
+    /// this asks the device itself, which returns the serial number printed on its label.
+    ///
     /// This may return None if the device doesn't provide a serial number.
     pub fn serial_number(&self) -> DeviceResult<Option<String>> {
-        match self.hid_device.get_device_info() {
-            Ok(device_info) => {
-                if let Some(serial) = device_info.serial_number() {
-                    if !serial.is_empty() {
-                        return Ok(Some(String::from(serial)));
-                    }
-                }
+        let device_info = self.hid_device.get_device_info()?;
+        let system_serial_number = device_info
+            .serial_number()
+            .filter(|serial| !serial.is_empty())
+            .map(String::from);
 
-                Ok(None)
-            }
-            Err(error) => Err(DeviceError::HidError(error)),
+        let is_bluetooth = matches!(device_info.bus_type(), BusType::Bluetooth);
+        if system_serial_number.is_some() && !is_bluetooth {
+            return Ok(system_serial_number);
         }
+
+        if let Some(information) = self.device_information()? {
+            if information.has_serial_number() {
+                let reply =
+                    self.query(&generate_get_serial_number_bytes(information.feature_index))?;
+                if let Some(serial_number) = parse_serial_number(&reply) {
+                    return Ok(Some(serial_number));
+                }
+            }
+        }
+
+        Ok(system_serial_number)
+    }
+
+    /// Queries the unit ID of the device, eight hexadecimal digits that are unique to it. It is the
+    /// same over USB and Bluetooth.
+    ///
+    /// This may return None if the device doesn't provide a unit ID.
+    pub fn unit_id(&self) -> DeviceResult<Option<String>> {
+        Ok(self
+            .device_information()?
+            .map(|information| information.unit_id()))
+    }
+
+    /// Queries the firmware version of the device, as shown in Logitech G HUB, e.g. `1.2.73`.
+    ///
+    /// This may return None if the device doesn't provide a firmware version.
+    pub fn firmware_version(&self) -> DeviceResult<Option<String>> {
+        let Some(information) = self.device_information()? else {
+            return Ok(None);
+        };
+
+        // The device has several entities, such as a bootloader and the firmware itself
+        for entity in 0..information.entity_count() {
+            let reply = self.query(&generate_get_firmware_information_bytes(
+                information.feature_index,
+                entity,
+            ))?;
+            if let Some(firmware_version) = parse_firmware_version(&reply) {
+                return Ok(Some(firmware_version));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Queries what the device tells about itself. Returns `None` if the device doesn't support
+    /// this. The information never changes, so the device is only asked once.
+    fn device_information(&self) -> DeviceResult<Option<DeviceInformation>> {
+        if let Some(information) = self.device_information.get() {
+            return Ok(*information);
+        }
+
+        let reply = self.query(&generate_get_feature_index_bytes(
+            DEVICE_INFORMATION_FEATURE_ID,
+        ))?;
+        // An index of zero means that the device doesn't have the feature
+        let information = match reply[4] {
+            0 => None,
+            feature_index => Some(DeviceInformation {
+                feature_index,
+                reply: self.query(&generate_get_device_information_bytes(feature_index))?,
+            }),
+        };
+
+        Ok(*self.device_information.get_or_init(|| information))
     }
 
     /// Returns the unique device path.
@@ -579,6 +650,65 @@ fn read_reply(
     }
 }
 
+/// The HID++ feature that tells the device's serial number, unit ID and firmware version. Its index
+/// differs between devices, so it has to be looked up.
+const DEVICE_INFORMATION_FEATURE_ID: u16 = 0x0003;
+
+/// What a device tells about itself through the device information feature.
+#[derive(Debug, Clone, Copy)]
+struct DeviceInformation {
+    feature_index: u8,
+    reply: Report,
+}
+
+impl DeviceInformation {
+    fn entity_count(&self) -> u8 {
+        self.reply[HEADER_LENGTH].min(MAXIMUM_ENTITY_COUNT)
+    }
+
+    fn unit_id(&self) -> String {
+        self.reply[HEADER_LENGTH + 1..HEADER_LENGTH + 5]
+            .iter()
+            .map(|byte| format!("{:02x}", byte))
+            .collect()
+    }
+
+    /// Returns true if the device can be asked for its serial number.
+    fn has_serial_number(&self) -> bool {
+        // The capabilities are in byte 14 after the header
+        self.reply[HEADER_LENGTH + 14] & 0x01 != 0
+    }
+}
+
+/// The most entities to ask for their firmware information. Each one needs its own software ID, see
+/// [`generate_get_firmware_information_bytes`].
+const MAXIMUM_ENTITY_COUNT: u8 = 8;
+
+/// Returns the firmware version from a reply about one of the device's entities, or `None` if the
+/// entity isn't the firmware.
+fn parse_firmware_version(reply: &Report) -> Option<String> {
+    let entity = &reply[HEADER_LENGTH..];
+    let is_firmware = entity[0] & 0x0f == 0;
+    // The version is stored as decimal digits, so 0x73 means 73
+    let is_decimal = entity[4..8]
+        .iter()
+        .all(|byte| byte >> 4 <= 9 && byte & 0x0f <= 9);
+
+    (is_firmware && is_decimal).then(|| {
+        let build = u16::from_be_bytes([entity[6], entity[7]]);
+        format!("{:x}.{:x}.{:x}", entity[4], entity[5], build)
+    })
+}
+
+fn parse_serial_number(reply: &Report) -> Option<String> {
+    let serial_number: String = reply[HEADER_LENGTH..HEADER_LENGTH + 12]
+        .iter()
+        .take_while(|byte| byte.is_ascii_graphic())
+        .map(|byte| char::from(*byte))
+        .collect();
+    (!serial_number.is_empty()).then_some(serial_number)
+}
+
 const VENDOR_ID: u16 = 0x046d;
 const USAGE_PAGE: u16 = 0xff43;
 
@@ -823,10 +953,185 @@ fn generate_get_back_brightness_percentage_bytes() -> [u8; 20] {
     ]
 }
 
+fn generate_get_feature_index_bytes(feature_id: u16) -> [u8; 20] {
+    let feature_id_bytes = feature_id.to_be_bytes();
+
+    [
+        0x11,
+        0xff,
+        0x00,
+        0x01,
+        feature_id_bytes[0],
+        feature_id_bytes[1],
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    ]
+}
+
+fn generate_get_device_information_bytes(feature_index: u8) -> [u8; 20] {
+    [
+        0x11,
+        0xff,
+        feature_index,
+        0x01,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
+/// The reply doesn't say which entity it is about. Another process may be asking about a different
+/// one, so each entity gets its own software ID (the lower half of the fourth byte).
+fn generate_get_firmware_information_bytes(feature_index: u8, entity: u8) -> [u8; 20] {
+    [
+        0x11,
+        0xff,
+        feature_index,
+        0x10 | (entity + 1),
+        entity,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    ]
+}
+
+fn generate_get_serial_number_bytes(feature_index: u8) -> [u8; 20] {
+    [
+        0x11,
+        0xff,
+        feature_index,
+        0x21,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    // Replies captured from a Litra Beam LX, with the unit ID and serial number replaced
+    const DEVICE_INFORMATION_REPLY: Report = [
+        0x11, 0xff, 0x02, 0x01, 0x04, 0x01, 0x23, 0x45, 0x67, 0x00, 0x0a, 0xb9, 0x03, 0xc9, 0x03,
+        0x00, 0x00, 0x00, 0x01, 0x00,
+    ];
+    const SERIAL_NUMBER_REPLY: Report = [
+        0x11, 0xff, 0x02, 0x21, 0x31, 0x32, 0x33, 0x34, 0x41, 0x42, 0x43, 0x44, 0x35, 0x36, 0x37,
+        0x38, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn test_device_information_has_serial_number() {
+        let mut information = DeviceInformation {
+            feature_index: 0x02,
+            reply: DEVICE_INFORMATION_REPLY,
+        };
+        assert!(information.has_serial_number());
+
+        information.reply[18] = 0x00;
+        assert!(!information.has_serial_number());
+    }
+
+    #[test]
+    fn test_device_information_unit_id() {
+        let information = DeviceInformation {
+            feature_index: 0x02,
+            reply: DEVICE_INFORMATION_REPLY,
+        };
+        assert_eq!(information.entity_count(), 4);
+        assert_eq!(information.unit_id(), "01234567");
+    }
+
+    #[test]
+    fn test_parse_firmware_version() {
+        let bootloader: Report = [
+            0x11, 0xff, 0x02, 0x11, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut firmware: Report = [
+            0x11, 0xff, 0x02, 0x12, 0x00, 0x49, 0x4c, 0x4c, 0x01, 0x02, 0x00, 0x73, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(parse_firmware_version(&bootloader), None);
+        assert_eq!(
+            parse_firmware_version(&firmware),
+            Some("1.2.73".to_string())
+        );
+
+        firmware[11] = 0x7a;
+        assert_eq!(parse_firmware_version(&firmware), None);
+    }
+
+    #[test]
+    fn test_firmware_information_requests_can_be_told_apart() {
+        let first = generate_get_firmware_information_bytes(0x02, 0);
+        let second = generate_get_firmware_information_bytes(0x02, 1);
+        assert_ne!(first[..HEADER_LENGTH], second[..HEADER_LENGTH]);
+    }
+
+    #[test]
+    fn test_parse_serial_number() {
+        assert_eq!(
+            parse_serial_number(&SERIAL_NUMBER_REPLY),
+            Some("1234ABCD5678".to_string())
+        );
+
+        let mut empty = SERIAL_NUMBER_REPLY;
+        empty[4..].fill(0x00);
+        assert_eq!(parse_serial_number(&empty), None);
+    }
 
     // The start of reports captured from a Litra Glow
     const IS_ON_REPLY: &[u8] = &[0x11, 0xff, 0x04, 0x01, 0x01, 0x00];
