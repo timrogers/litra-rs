@@ -3,6 +3,9 @@ name: SSH Debug (tmate)
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   tmate:
     runs-on: ubuntu-latest
