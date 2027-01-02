@@ -1,6 +1,6 @@
 [package]
 name = "litra"
-version = "3.4.1"
+version = "3.4.2"
 edition = "2021"
 authors = ["Tim Rogers <timrogers@github.com>"]
 description = "Control Logitech Litra lights from the command line, Model Context Protocol (MCP) clients and Rust applications"
