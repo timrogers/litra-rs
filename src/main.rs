@@ -45,7 +45,7 @@ impl TypedValueParser for DeviceTypeValueParser {
 #[cfg(feature = "mcp")]
 mod mcp;
 
-/// Control your USB-connected Logitech Litra lights from the command line
+/// Control your Logitech Litra lights from the command line
 #[cfg(feature = "cli")]
 #[derive(Debug, Parser)]
 #[clap(
@@ -221,7 +221,7 @@ enum Commands {
         value: Option<u16>,
         #[clap(
             long,
-            short,
+            short('b'),
             help = "The number of percentage points to increase the brightness by",
             group = "brightness-up",
             value_parser = clap::value_parser!(u8).range(1..=100)
@@ -256,7 +256,7 @@ enum Commands {
         value: Option<u16>,
         #[clap(
             long,
-            short,
+            short('b'),
             help = "The number of percentage points to reduce the brightness by",
             group = "brightness-down",
             value_parser = clap::value_parser!(u8).range(1..=100)
@@ -1112,17 +1112,8 @@ fn handle_back_color_command(
         Some(&DeviceType::LitraBeamLX),
         |device_handle| match hex_to_rgb(hex) {
             Ok((r, g, b)) => match zone_id {
-                None => {
-                    for i in 1..=7 {
-                        device_handle.set_back_color(i, r, g, b)?;
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Ok(())
-                }
-                Some(id) => {
-                    device_handle.set_back_color(id, r, g, b)?;
-                    Ok(())
-                }
+                None => device_handle.set_back_color_for_all_zones(r, g, b),
+                Some(id) => device_handle.set_back_color(id, r, g, b),
             },
             Err(error) => Err(DeviceError::InvalidColor(error)),
         },
@@ -1665,6 +1656,54 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_brightness_short_options() {
+        use clap::CommandFactory;
+
+        Cli::command().debug_assert();
+
+        for command in ["brightness", "brightness-up", "brightness-down"] {
+            for percentage_flag in ["-b", "--percentage"] {
+                let cli = Cli::try_parse_from([
+                    "litra",
+                    command,
+                    "-p",
+                    "/dev/litra",
+                    percentage_flag,
+                    "5",
+                ])
+                .unwrap();
+                match cli.command {
+                    Commands::Brightness {
+                        device_path,
+                        percentage,
+                        ..
+                    }
+                    | Commands::BrightnessUp {
+                        device_path,
+                        percentage,
+                        ..
+                    }
+                    | Commands::BrightnessDown {
+                        device_path,
+                        percentage,
+                        ..
+                    } => {
+                        assert_eq!(device_path.as_deref(), Some("/dev/litra"));
+                        assert_eq!(percentage, Some(5));
+                    }
+                    _ => panic!("unexpected command"),
+                }
+            }
+
+            assert!(Cli::try_parse_from(["litra", command, "-p", "5", "-v", "10"]).is_ok());
+            assert!(Cli::try_parse_from(["litra", command, "-b", "0"]).is_err());
+            assert!(Cli::try_parse_from(["litra", command, "-b", "101"]).is_err());
+            assert!(Cli::try_parse_from(["litra", command, "-b", "5", "-v", "10"]).is_err());
+            assert!(Cli::try_parse_from(["litra", command, "-p", "5"]).is_err());
+        }
+    }
 
     #[test]
     fn test_percentage_within_range_zero_percent() {

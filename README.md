@@ -19,11 +19,11 @@ With this tool, you can:
 
 ## Supported devices
 
-The following Logitech Litra devices, __connected via USB__, are supported:
+This tool supports controlling the following Logitech Litra devices:
 
-* [Logitech Litra Glow](https://www.logitech.com/en-gb/products/lighting/litra-glow.946-000002.html)
-* [Logitech Litra Beam](https://www.logitech.com/en-gb/products/lighting/litra-beam.946-000007.html)
-* [Logitech Litra Beam LX](https://www.logitechg.com/en-gb/products/cameras-lighting/litra-beam-lx-led-light.946-000015.html)
+* [Logitech Litra Glow](https://www.logitech.com/en-gb/products/lighting/litra-glow.946-000002.html) (USB)
+* [Logitech Litra Beam](https://www.logitech.com/en-gb/products/lighting/litra-beam.946-000007.html) (USB)
+* [Logitech Litra Beam LX](https://www.logitechg.com/en-gb/products/cameras-lighting/litra-beam-lx-led-light.946-000015.html) (USB and Bluetooth LE)
 
 ## Installation
 
@@ -83,6 +83,8 @@ The following commands are available for controlling your devices:
 - `litra back-brightness-up`: Increases the brightness of the colorful backlight on your Logitech Litra Beam LX device, using `--percentage` (with a number of percentage points to add to the backlight's brightness)
 - `litra back-brightness-down`: Decreases the brightness of the colorful backlight on your Logitech Litra Beam LX device, using `--percentage` (with a number of percentage points to subtract from the backlight's brightness)
 - `litra back-color`: Sets the color of the colorful backlight on your Logitech Litra Beam LX device, using `--color` (a named color) or  `--value` (a hexadecimal color code, e.g. `FF0000` for red). You can optionally target a specific zone with `--zone` (numbered 1 to 7 from left to right).
+
+For brightness commands, `--percentage` can also be specified as `-b`.
 
 By default, these commands target all connected Litra devices, but this can be filtered down using one of the following device targeting options:
 
