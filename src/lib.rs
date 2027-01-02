@@ -260,6 +260,8 @@ impl Device<'_> {
 }
 
 /// The handle of an opened device that can be used for getting and setting the device status.
+///
+/// Getting and setting both wait for the device to reply, and return an error if it doesn't.
 #[derive(Debug)]
 pub struct DeviceHandle {
     hid_device: HidDevice,
@@ -312,6 +314,9 @@ impl DeviceHandle {
     ///
     /// The device's reports are delivered to every process that has it open, so the next report
     /// is not necessarily the reply to our request.
+    ///
+    /// The device also replies when something is set. Waiting for that keeps requests from piling
+    /// up: over Bluetooth they can be sent much faster than the device receives them.
     fn query(&self, request: &Report) -> DeviceResult<Report> {
         // Discard reports that arrived before this request, as they may hold outdated values.
         let mut discarded = [0x00; REPORT_LENGTH];
@@ -352,7 +357,7 @@ impl DeviceHandle {
     pub fn set_on(&self, on: bool) -> DeviceResult<()> {
         let message = generate_set_on_bytes(&self.device_type, on);
 
-        self.hid_device.write(&message)?;
+        self.query(&message)?;
         Ok(())
     }
 
@@ -376,7 +381,7 @@ impl DeviceHandle {
         let message =
             generate_set_brightness_in_lumen_bytes(&self.device_type, brightness_in_lumen);
 
-        self.hid_device.write(&message)?;
+        self.query(&message)?;
         Ok(())
     }
 
@@ -418,7 +423,7 @@ impl DeviceHandle {
         let message =
             generate_set_temperature_in_kelvin_bytes(&self.device_type, temperature_in_kelvin);
 
-        self.hid_device.write(&message)?;
+        self.query(&message)?;
         Ok(())
     }
 
@@ -448,8 +453,8 @@ impl DeviceHandle {
         // The device seems to freak out if these values are 0, prevent it
         let message = generate_set_back_color_bytes(zone_id, red.max(1), green.max(1), blue.max(1));
 
-        self.hid_device.write(&message)?;
-        self.hid_device.write(&generate_show_back_color_bytes())?;
+        self.query(&message)?;
+        self.query(&generate_show_back_color_bytes())?;
         Ok(())
     }
 
@@ -463,8 +468,8 @@ impl DeviceHandle {
         let message =
             generate_set_back_color_for_all_zones_bytes(red.max(1), green.max(1), blue.max(1));
 
-        self.hid_device.write(&message)?;
-        self.hid_device.write(&generate_show_back_color_bytes())?;
+        self.query(&message)?;
+        self.query(&generate_show_back_color_bytes())?;
         Ok(())
     }
 
@@ -479,7 +484,7 @@ impl DeviceHandle {
 
         let message = generate_set_back_brightness_percentage_bytes(brightness);
 
-        self.hid_device.write(&message)?;
+        self.query(&message)?;
         Ok(())
     }
 
@@ -491,7 +496,7 @@ impl DeviceHandle {
         }
         let message = generate_set_back_on_bytes(on);
 
-        self.hid_device.write(&message)?;
+        self.query(&message)?;
         Ok(())
     }
 
@@ -863,6 +868,15 @@ mod tests {
         let request = generate_get_brightness_in_lumen_bytes(&DeviceType::LitraGlow);
         let reply = read_reply_from(&request, &reports).unwrap().unwrap();
         assert_eq!(&reply[..6], BRIGHTNESS_REPLY);
+    }
+
+    #[test]
+    fn test_read_reply_returns_the_reply_to_setting_a_value() {
+        let request = generate_set_brightness_in_lumen_bytes(&DeviceType::LitraGlow, 112);
+        let reply = read_reply_from(&request, &[BRIGHTNESS_REPLY, SET_BRIGHTNESS_REPLY])
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply[..6], SET_BRIGHTNESS_REPLY);
     }
 
     #[test]
